@@ -314,8 +314,8 @@ react/cjs/react-jsx-runtime.production.js:
       "background:linear-gradient(135deg,#8B7BFF,#5A4BD6);color:#fff;font-size:22px;",
       "box-shadow:0 10px 26px rgba(90,75,214,.5);display:flex;align-items:center;justify-content:center;}",
       "#da-bubble:active{transform:scale(.94);}",
-      "#da-panel{position:fixed;inset:0;z-index:9100;display:flex;align-items:flex-end;",
-      "justify-content:center;background:rgba(6,6,10,.55);animation:daFade 140ms ease both;}",
+      "#da-panel{position:fixed;left:0;right:0;top:0;height:100%;z-index:9100;display:flex;",
+      "align-items:flex-end;justify-content:center;background:rgba(6,6,10,.55);animation:daFade 140ms ease both;}",
       "@keyframes daFade{from{opacity:0}to{opacity:1}}",
       "#da-sheet{width:100%;max-width:440px;box-sizing:border-box;background:#151425;",
       "border:1px solid rgba(255,255,255,.12);border-radius:22px 22px 0 0;",
@@ -433,7 +433,22 @@ react/cjs/react-jsx-runtime.production.js:
       if (e.key === "Enter") send();
     });
     document.getElementById("da-reload").onclick = function () { location.reload(); };
-    document.getElementById("da-field").focus();
+
+    // Track the keyboard directly instead of letting the panel fight it — the
+    // same fix that solved this exact "panel goes invisible when the keyboard
+    // opens" problem in the couple's app. No auto-focus either: opening the
+    // panel and popping the keyboard in the very same instant was the race
+    // that broke it before.
+    function layout() {
+      var vv = window.visualViewport;
+      if (!vv) return;
+      back.style.height = vv.height + "px";
+      back.style.top = vv.offsetTop + "px";
+    }
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", layout);
+      layout();
+    }
   }
 
   function start() {
