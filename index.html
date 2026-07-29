@@ -145,5 +145,351 @@ react/cjs/react-jsx-runtime.production.js:
   else document.getElementById("root").innerHTML = "<div id=\"boot-msg\">" + msg + "</div>";
 }
 </script>
+<script>
+/* ═══════════════════════════════════════════════════════════════════
+   Universal assistant — DAY//2004
+   ───────────────────────────────────────────────────────────────────
+   A floating bubble reachable from every screen. Type in Arabic or
+   French ("ذكرني الساعة أربعة", "note dans le matin: appeler maman"),
+   and it:
+     1. asks the AI to pull out {scene, task, time} as JSON
+     2. finds the matching scene by name/time-of-day, or creates a new
+        one if nothing matches — the Scenes screen already renders
+        however many scenes exist, so a new one just shows up
+     3. saves through the exact same path the app itself uses
+        (localStorage in the app's own wrapped format, AND the
+        day2004_kv Supabase table) so nothing about how data is
+        stored has to change
+     4. offers a one-tap reload so the change appears immediately —
+        React only re-reads storage on mount, so a live update inside
+        an already-open screen isn't possible without touching the
+        app's own state, and reload is the reliable way to guarantee
+        correctness rather than risk a half-updated screen.
+   ═══════════════════════════════════════════════════════════════════ */
+(function () {
+  var SB_URL = "https://fjfqdvbtjjaneqzhbufa.supabase.co";
+  var SB_KEY = "sb_publishable_FLhMkeRhens39c8s2GaW_A_hvNK6sAb";
+  var KV_TABLE = "day2004_kv";
+  var SCENES_KEY = "day2004-scenes";
+  var H = { apikey: SB_KEY, Authorization: "Bearer " + SB_KEY };
+  var HJ = Object.assign({ "Content-Type": "application/json" }, H);
+
+  function uid() {
+    return (typeof crypto !== "undefined" && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : "id-" + Math.random().toString(36).slice(2) + Date.now();
+  }
+
+  /* ---------- reading / writing scenes exactly like the app does ---------- */
+  function readLocal() {
+    try {
+      var raw = window.localStorage.getItem(SCENES_KEY);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && "v" in parsed ? parsed.v : parsed;
+    } catch (e) { return null; }
+  }
+
+  async function readCloud() {
+    try {
+      var r = await fetch(
+        SB_URL + "/rest/v1/" + KV_TABLE + "?key=eq." + SCENES_KEY + "&select=value",
+        { headers: H }
+      );
+      var rows = await r.json();
+      return Array.isArray(rows) && rows[0] ? rows[0].value : null;
+    } catch (e) { return null; }
+  }
+
+  async function loadScenes() {
+    var cloud = await readCloud();
+    if (cloud) return cloud;
+    var local = readLocal();
+    return local || [];
+  }
+
+  async function saveScenes(scenes) {
+    var now = new Date().toISOString();
+    try {
+      window.localStorage.setItem(SCENES_KEY, JSON.stringify({ v: scenes, t: now }));
+    } catch (e) {}
+    try {
+      await fetch(SB_URL + "/rest/v1/" + KV_TABLE, {
+        method: "POST",
+        headers: Object.assign({ Prefer: "resolution=merge-duplicates,return=minimal" }, HJ),
+        body: JSON.stringify({ key: SCENES_KEY, value: scenes, updated_at: now }),
+      });
+    } catch (e) {}
+  }
+
+  /* ---------- ask the AI to turn free text into a structured task ---------- */
+  async function extractTask(text, existingSceneNames) {
+    var system =
+      "You read a short message from the user, in Arabic (Levantine/Shami) or French, and " +
+      "turn it into a single task for a daily-planner app. The app organises the day into " +
+      "named time-blocks called \\\"scenes\\\" (for example: MORNING, WORK MODE, EVENING). " +
+      "Existing scenes right now: " + (existingSceneNames.join(", ") || "none yet") + ".\\n\\n" +
+      "Decide which scene the task belongs to. If the message clearly matches an existing " +
+      "scene (by name or by the time of day it refers to), reuse that scene's exact name. " +
+      "If it doesn't fit any existing scene, invent a short, fitting new scene name in " +
+      "ALL CAPS (2-3 words, e.g. \\\"NIGHT ROUTINE\\\").\\n\\n" +
+      "Write the task's own name in French, short and natural — regardless of what language " +
+      "the user typed in. If a specific clock time is mentioned or implied, include it as " +
+      "24-hour HH:MM; otherwise use an empty string.\\n\\n" +
+      "Respond with ONLY this JSON object, nothing else, no markdown fences:\\n" +
+      '{"scene":"...", "isNewScene": true|false, "task":"...", "time":"HH:MM or empty"}';
+
+    try {
+      var r = await fetch(SB_URL + "/functions/v1/companion-chat", {
+        method: "POST",
+        headers: HJ,
+        body: JSON.stringify({ message: text, personality: system, raw: true }),
+      });
+      var data = await r.json();
+      var raw = (data && data.reply) || "";
+      var match = raw.match(/\{[\s\S]*\}/);
+      if (!match) return null;
+      return JSON.parse(match[0]);
+    } catch (e) { return null; }
+  }
+
+  /* ---------- apply the extracted task to the scenes array ---------- */
+  function timeBlockFor(hhmm) {
+    if (!hhmm) return "";
+    var h = parseInt(hhmm.split(":")[0], 10);
+    if (h >= 5 && h < 11) return "07:00 — 11:00";
+    if (h >= 11 && h < 17) return "11:00 — 17:00";
+    if (h >= 17 && h < 23) return "17:00 — 23:00";
+    return "23:00 — 05:00";
+  }
+
+  async function applyTask(parsed) {
+    var scenes = await loadScenes();
+    var name = String(parsed.scene || "").trim().toUpperCase();
+    var scene = scenes.find(function (s) { return (s.name || "").toUpperCase() === name; });
+
+    if (!scene) {
+      scene = {
+        id: name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || uid(),
+        name: name || "NEW SCENE",
+        time: timeBlockFor(parsed.time) || "— ",
+        tasks: [],
+      };
+      scenes = scenes.concat([scene]);
+    }
+
+    scene.tasks = (scene.tasks || []).concat([{
+      id: uid(),
+      name: parsed.task || "",
+      time: parsed.time || "",
+      done: false,
+      star: false,
+    }]);
+
+    await saveScenes(scenes);
+    return scene.name;
+  }
+
+  /* ---------- the floating bubble + panel ---------- */
+  var L = {
+    ar: { placeholder: "احكيلي شو بدك تحطي…", send: "بعت", added: function (s) { return "✓ ضفتها لـ " + s; },
+          error: "ما قدرت افهم، جربي كمان مرة بطريقة تانية", reload: "تحديث الآن", later: "بعدين", thinking: "…" },
+    fr: { placeholder: "Dites-moi quoi ajouter…", send: "Envoyer", added: function (s) { return "✓ Ajouté à " + s; },
+          error: "Je n'ai pas compris, réessayez autrement", reload: "Recharger", later: "Plus tard", thinking: "…" },
+  };
+  function lang() {
+    var t = (document.getElementById("da-field") || {}).value || "";
+    return /[\u0600-\u06FF]/.test(t) ? "ar" : "fr";
+  }
+
+  var panelOpen = false;
+
+  function ensureStyles() {
+    if (document.getElementById("da-style")) return;
+    var st = document.createElement("style");
+    st.id = "da-style";
+    st.textContent = [
+      "#da-bubble{position:fixed;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));",
+      "z-index:9000;width:54px;height:54px;border-radius:50%;border:none;",
+      "background:linear-gradient(135deg,#8B7BFF,#5A4BD6);color:#fff;font-size:22px;",
+      "box-shadow:0 10px 26px rgba(90,75,214,.5);display:flex;align-items:center;justify-content:center;}",
+      "#da-bubble:active{transform:scale(.94);}",
+      "#da-panel{position:fixed;inset:0;z-index:9100;display:flex;align-items:flex-end;",
+      "justify-content:center;background:rgba(6,6,10,.55);animation:daFade 140ms ease both;}",
+      "@keyframes daFade{from{opacity:0}to{opacity:1}}",
+      "#da-sheet{width:100%;max-width:440px;box-sizing:border-box;background:#151425;",
+      "border:1px solid rgba(255,255,255,.12);border-radius:22px 22px 0 0;",
+      "padding:16px 16px calc(16px + env(safe-area-inset-bottom));",
+      "box-shadow:0 -10px 40px rgba(0,0,0,.5);",
+      "animation:daUp 200ms cubic-bezier(.2,.9,.3,1.05) both;}",
+      "@keyframes daUp{from{opacity:0;transform:translateY(24px)}to{opacity:1;transform:none}}",
+      "#da-log{max-height:38vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;",
+      "margin-bottom:10px;}",
+      ".da-row{display:flex;}",
+      ".da-row.me{justify-content:flex-end;}",
+      ".da-bubble{max-width:82%;padding:9px 13px;border-radius:14px;font-size:14px;",
+      "line-height:1.4;color:#F1EEFF;animation:daPop 160ms cubic-bezier(.2,.9,.3,1.1) both;}",
+      ".da-row.me .da-bubble{background:#5A4BD6;border-bottom-right-radius:4px;}",
+      ".da-row.them .da-bubble{background:#242238;border-bottom-left-radius:4px;}",
+      "@keyframes daPop{from{opacity:0;transform:scale(.85)}to{opacity:1;transform:none}}",
+      "#da-inputrow{display:flex;gap:8px;align-items:center;}",
+      "#da-field{flex:1;background:#1F1D30;border:1px solid rgba(255,255,255,.14);",
+      "border-radius:20px;color:#F1EEFF;font-size:15px;padding:10px 15px;}",
+      "#da-send{width:40px;height:40px;border-radius:50%;border:none;flex:none;",
+      "background:linear-gradient(135deg,#8B7BFF,#5A4BD6);color:#fff;font-size:15px;}",
+      "#da-reload{margin-top:10px;width:100%;background:rgba(139,123,255,.16);",
+      "border:1px solid rgba(139,123,255,.4);color:#C9BFFF;border-radius:14px;",
+      "padding:11px;font-size:13.5px;font-weight:600;display:none;",
+      "animation:daPop 180ms cubic-bezier(.2,.9,.3,1.1) both;}",
+    ].join("\n");
+    document.head.appendChild(st);
+  }
+
+  function ensureBubble() {
+    if (document.getElementById("da-bubble")) return;
+    ensureStyles();
+    var b = document.createElement("button");
+    b.id = "da-bubble";
+    b.textContent = "✦";
+    b.setAttribute("aria-label", "assistant");
+    b.onclick = openPanel;
+    document.body.appendChild(b);
+    if (b.animate) {
+      b.animate(
+        [{ opacity: 0, transform: "scale(.5)" }, { opacity: 1, transform: "scale(1)" }],
+        { duration: 260, easing: "cubic-bezier(.2,.9,.3,1.2)", fill: "both" }
+      );
+    }
+  }
+
+  function closePanel() {
+    var p = document.getElementById("da-panel");
+    if (p) p.remove();
+    panelOpen = false;
+  }
+
+  function addLine(text, mine) {
+    var log = document.getElementById("da-log");
+    var row = document.createElement("div");
+    row.className = "da-row " + (mine ? "me" : "them");
+    var b = document.createElement("div");
+    b.className = "da-bubble";
+    b.textContent = text;
+    row.appendChild(b);
+    log.appendChild(row);
+    log.scrollTop = log.scrollHeight;
+    return b;
+  }
+
+  async function send() {
+    var field = document.getElementById("da-field");
+    var text = field.value.trim();
+    if (!text) return;
+    var t = L[lang()];
+    field.value = "";
+    addLine(text, true);
+    var thinking = addLine(t.thinking, false);
+
+    try {
+      var scenes = await loadScenes();
+      var names = scenes.map(function (s) { return s.name; });
+      var parsed = await extractTask(text, names);
+      if (!parsed || !parsed.task) {
+        thinking.textContent = t.error;
+        return;
+      }
+      var sceneName = await applyTask(parsed);
+      thinking.textContent = t.added(sceneName);
+      document.getElementById("da-reload").style.display = "block";
+    } catch (e) {
+      thinking.textContent = t.error;
+    }
+  }
+
+  function openPanel() {
+    if (panelOpen) return;
+    panelOpen = true;
+    ensureStyles();
+    var t = L[lang()];
+
+    var back = document.createElement("div");
+    back.id = "da-panel";
+    back.onclick = function (e) { if (e.target === back) closePanel(); };
+
+    var sheet = document.createElement("div");
+    sheet.id = "da-sheet";
+    sheet.innerHTML =
+      '<div id="da-log"></div>' +
+      '<div id="da-inputrow">' +
+        '<input id="da-field" placeholder="' + t.placeholder + '" />' +
+        '<button id="da-send">➤</button>' +
+      '</div>' +
+      '<button id="da-reload">' + t.reload + '</button>';
+    back.appendChild(sheet);
+    document.body.appendChild(back);
+
+    document.getElementById("da-send").onclick = send;
+    document.getElementById("da-field").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") send();
+    });
+    document.getElementById("da-reload").onclick = function () { location.reload(); };
+    document.getElementById("da-field").focus();
+  }
+
+  function start() {
+    if (!document.body) return setTimeout(start, 60);
+    ensureBubble();
+  }
+  window.addEventListener("load", start);
+  setTimeout(start, 400);
+})();
+</script>
+
+<script>
+/* ═══════════════════════════════════════════════════════════════════
+   App-wide screen-transition animation.
+   ───────────────────────────────────────────────────────────────────
+   This app styles everything with inline JS style objects rather than
+   CSS classes, so there's no shared class name to hook a CSS animation
+   onto. Instead: watch #root's own direct children for changes (that's
+   exactly what happens on every tab switch / screen navigation) and
+   animate whichever one is new — using the Web Animations API, driven
+   straight from JS, so it can't be silently skipped the way a CSS
+   class-triggered animation sometimes can.
+   ═══════════════════════════════════════════════════════════════════ */
+(function () {
+  function animateIn(el) {
+    if (!el || !el.animate || el.__daAnimated) return;
+    el.__daAnimated = true;
+    el.animate(
+      [
+        { opacity: 0, transform: "translateY(8px)" },
+        { opacity: 1, transform: "none" },
+      ],
+      { duration: 190, easing: "cubic-bezier(.2,.9,.3,1.02)", fill: "both" }
+    );
+  }
+
+  function watch() {
+    var root = document.getElementById("root");
+    if (!root) return setTimeout(watch, 100);
+
+    // animate whatever's already there once at boot
+    Array.prototype.forEach.call(root.children, animateIn);
+
+    var mo = new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var added = muts[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {
+          if (added[j].nodeType === 1) animateIn(added[j]);
+        }
+      }
+    });
+    mo.observe(root, { childList: true, subtree: false });
+  }
+  window.addEventListener("load", watch);
+  setTimeout(watch, 300);
+})();
+</script>
 </body>
 </html>
