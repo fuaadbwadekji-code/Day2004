@@ -21,7 +21,7 @@
 window.addEventListener("error", function (e) {
   var el = document.getElementById("boot-msg");
   if (el) { el.textContent = "\u26A0\uFE0F Error:\n\n" + (e.message || e) + (e.filename ? ("\n\nFile: " + e.filename + ":" + e.lineno) : ""); }
-  else { document.getElementById("root").innerHTML = "<div id=\"boot-msg\">\u26A0\uFE0F Error:\n\n" + (e.message || e) + "</div>"; }
+  else { try { var b = document.createElement("div"); b.style.cssText = "position:fixed;left:12px;right:12px;bottom:96px;z-index:99999;background:#2a0a1a;color:#ffd0e0;border:1px solid #ff3dcb;border-radius:14px;padding:10px 12px;font:12px/1.4 monospace;white-space:pre-wrap;word-break:break-word"; b.textContent = "\u26A0\uFE0F " + (e.message || e) + (e.filename ? ("\n" + String(e.filename).split("/").pop() + ":" + e.lineno + ":" + e.colno) : ""); b.onclick = function () { b.remove(); }; document.body.appendChild(b); setTimeout(function () { try { b.remove(); } catch (_) {} }, 15000); } catch (_) {} }
 });
 window.addEventListener("unhandledrejection", function (e) {
   var msg = e.reason && e.reason.message ? e.reason.message : String(e.reason);
